@@ -1,0 +1,120 @@
+"""The training callback: the episode log, atomically published checkpoints and periodic evaluations.
+
+Checkpoints are trusted local PyTorch/SB3 files, not safe inputs from strangers.
+Only the H-frame prefix is retained: PPO batches already consumed by an update
+are never replayed into the optimizer on resume.
+"""
+import json
+import gzip
+import os
+import random
+from pathlib import Path
+import numpy as np
+import torch
+from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.save_util import load_from_zip_file
+from .compat import alias_legacy_modules
+
+
+
+def rng_state():
+    return dict(python=random.getstate(),numpy=np.random.get_state(),
+                torch=torch.get_rng_state(),cuda=torch.cuda.get_rng_state_all())
+
+
+def restore_rng(state):
+    random.setstate(state['python']);np.random.set_state(state['numpy'])
+    torch.set_rng_state(state['torch']);torch.cuda.set_rng_state_all(state['cuda'])
+
+
+def resolve_checkpoint(path):
+    path=Path(path).resolve()
+    if path.name=='latest.json':path=path.parent/json.loads(path.read_text())['checkpoint']
+    # state.json is the commit marker inside an atomically renamed directory.
+    if path.name.startswith('.'):raise ValueError('Unpublished checkpoint')
+    json.loads((path/'state.json').read_text())
+    return path
+
+
+class TrainingSession(BaseCallback):
+    def __init__(self,config,out,completed=0,updates=0):
+        super().__init__();self.config=config;self.out=Path(out)
+        self.completed=completed;self.updates=updates;self.latest=None
+        self.last_update_timesteps=0
+
+    def _on_step(self):
+        with (self.out/'episodes.jsonl').open('a',encoding='utf8') as f:
+            for worker,(done,info) in enumerate(zip(self.locals['dones'],self.locals['infos'])):
+                if done:
+                    self.completed+=1
+                    start={'start':info['episode_start']} if 'episode_start' in info else {}
+                    f.write(json.dumps(dict(episode=self.completed,worker=worker,seed=info['seed'],
+                        outcome=info['outcome'],layout=info['layout'],frames=info['elapsed_frames'],
+                        **info['episode'],**start))+'\n')
+        return self.completed<self.config['episodes']
+
+    def after_update(self,model):
+        self.updates+=1
+        self.last_update_timesteps=model.num_timesteps
+        evaluate=self.updates%self.config['eval_every']==0
+        if evaluate or self.updates%self.config['checkpoint_every']==0:
+            checkpoint=self.save(model,'update')
+            if evaluate:self.evaluate(model,checkpoint)
+
+    def save(self,model,phase):
+        if model._collecting:raise RuntimeError('Cannot checkpoint an in-flight rollout')
+        torch.cuda.synchronize(model.device)
+        name=f'update-{self.updates:08d}-step-{model.num_timesteps:012d}-{phase}'
+        parent=self.out/'checkpoints';parent.mkdir(exist_ok=True)
+        final=parent/name;temp=parent/('.'+name)
+        temp.mkdir()
+        model.save(temp/'model.zip')
+        b=model.rollout_buffer;s=model._gpu_sampler;start=b.frame_pos-b.history+1
+        state=dict(format=1,config=self.config,completed_episodes=self.completed,updates=self.updates,
+                   timesteps=model.num_timesteps,phase=phase,
+                   partial_rollout_discarded=model.num_timesteps>self.last_update_timesteps,
+                   policy_version=model.policy_version)
+        chunks=[]
+        for c in model.env.chunks:
+            chunks.append(dict(seeds=c.seeds,starts=[list(s) for s in c.starts],actions=c.actions,episodes=c.episodes.copy(),
+                               returns=c.returns.copy(),lengths=c.lengths.copy(),states=c.batch.states()))
+        with gzip.open(temp/'continuation.pt.gz','wb',compresslevel=1) as f:
+            torch.save(dict(rng=rng_state(),chunks=chunks,base_seed=model.env.base_seed,
+                        frames={k:v[start:b.frame_pos+1].cpu() for k,v in b.frames.items()},
+                        lengths=b.lengths[start:b.frame_pos+1].cpu(),starts=s.starts.cpu(),
+                        sampler_steps=s.steps),f)
+        (temp/'state.json').write_text(json.dumps(state,indent=2),encoding='utf8')
+        os.replace(temp,final)
+        pointer=parent/'.latest.json'
+        pointer.write_text(json.dumps(dict(checkpoint=name)),encoding='utf8')
+        os.replace(pointer,parent/'latest.json');self.latest=final
+        print(json.dumps(dict(event='checkpoint',path=str(final),**{k:state[k] for k in ('updates','timesteps','completed_episodes','phase')})),flush=True)
+        return final
+
+    def evaluate(self,model,checkpoint):
+        """Evaluate a saved checkpoint; the AB+ session (scripts/train.py) runs it in a separate process."""
+        raise NotImplementedError
+
+    def finish(self,model):
+        checkpoint=self.save(model,'final');self.evaluate(model,checkpoint)
+        (self.out/'result.json').write_text(json.dumps(dict(completed_episodes=self.completed,
+            timesteps=model.num_timesteps,updates=self.updates,checkpoint=str(checkpoint))),encoding='utf8')
+
+
+def warm_start_model(model,checkpoint):
+    """Weights only. New countdown input starts at zero; optimizer/RNG stay fresh."""
+    checkpoint=resolve_checkpoint(checkpoint)
+    alias_legacy_modules()
+    _,params,_=load_from_zip_file(checkpoint/'model.zip',device='cpu')
+    source=params['policy'];target=model.policy.state_dict();expanded=[]
+    for key,value in source.items():
+        if value.shape!=target[key].shape:
+            if not (key.endswith('player.0.weight') and value.ndim==2 and
+                    target[key].shape==(value.shape[0],value.shape[1]+1)):
+                raise ValueError(f'Unsupported migration shape: {key}')
+            extra=torch.zeros((value.shape[0],1),dtype=value.dtype)
+            source[key]=torch.cat([value,extra],dim=1);expanded.append(key)
+    model.policy.load_state_dict(source,strict=True)
+    if model.policy.optimizer.state:raise RuntimeError('Warm start requires a fresh optimizer')
+    return dict(checkpoint=str(checkpoint),expanded_zero_columns=expanded,
+                optimizer_restored=False,episode_state_restored=False)

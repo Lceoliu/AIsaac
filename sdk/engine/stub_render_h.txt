@@ -1,0 +1,10 @@
+# Headless drawing stubs for AB+ Linux v1.06.T1. Never stub ImageManager::apply_frame_images; it drains pending draw batches.
+0x870ad0 apply_data ret0
+0x718610 RecordPlayer
+0x4f2720 4ANM26Render
+0x4f2340 AnimationLayer11RenderFrame
+0x70dc50 15GridEntity_Wall6Render
+0x6fbbb0 15GridEntity_Door6Render
+0x4f4150 4ANM212BeginBatches
+0x512090 8Backdrop11RenderWalls
+0x50f850 8Backdrop11RenderFloor

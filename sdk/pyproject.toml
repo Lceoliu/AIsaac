@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isaacrl-abp"
+version = "0.2.0"
+description = "IsaacRL AB+ Gymnasium client, vector environments and disk state replay"
+requires-python = ">=3.10,<3.13"
+license = {file = "LICENSE"}
+dependencies = ["gymnasium==1.2.3", "numpy==1.26.4"]
+
+[tool.setuptools]
+packages = ["isaac_bridge"]
+
+[tool.setuptools.package-data]
+isaac_bridge = ["data/*.lua", "data/*.json"]

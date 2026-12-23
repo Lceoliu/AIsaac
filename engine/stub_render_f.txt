@@ -1,0 +1,12 @@
+# Pixel-preparation functions that return at once in render-lite mode (stage F).
+# KAGE::Graphics::ImageBase::apply_data builds vertex batches and registers the image for this
+# frame's draw list; it already returns 0 for off-screen quads, so callers handle 0.
+0x870ad0 apply_data ret0
+# KAGE::Graphics::ImageManager::apply_frame_images (0x873200) must NOT be stubbed.
+# Besides drawing, it drains the transparent-batch list (ImageManager+0x50, filled by
+# ImageBase::BeginBatch -> begin_quad_batch -> set_transparent_batch from entity shadows, text and
+# other Render paths) and returns each RenderBatch to its image's free list (ImageBase+0x78).
+# Stubbed, get_batch allocates a new 0x38-byte batch every frame and the list only grows: the game
+# leaked ~0.27 MiB per played episode and remove_image, which walks the list, made every reset
+# slower. Unstubbed its draws are no-ops under ABP_NULLGL; trajectories stay bit-identical
+# (checked by comparing trajectory hashes before and after) and the leak is gone.

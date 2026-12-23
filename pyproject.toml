@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "isaac-abplus-gym"
+version = "0.1.0"
+description = "Reinforcement-learning environment on the original engine of The Binding of Isaac: Afterbirth+ (native Linux), with a GPU PPO baseline"
+readme = "README.md"
+license = {text = "GPL-3.0-only"}
+requires-python = ">=3.10"
+keywords = ["reinforcement-learning", "gymnasium", "environment", "the-binding-of-isaac", "ppo"]
+classifiers = [
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.26",
+    "gymnasium>=1.0",
+]
+
+[project.optional-dependencies]
+# The PPO baseline: training, evaluation of checkpoints and the vectorised environment.
+baseline = [
+    "torch>=2.3",
+    "stable-baselines3>=2.3",
+    "sb3-contrib>=2.3",
+]
+
+[project.scripts]
+abplus-train = "abplus_gym.scripts.train:main"
+abplus-eval = "abplus_gym.scripts.evaluate:main"
+abplus-replay = "abplus_gym.scripts.replay_view:main"
+abplus-dashboard = "abplus_gym.scripts.dashboard:main"
+
+[tool.setuptools]
+packages = ["abplus_gym", "abplus_gym.scripts"]
+
+[tool.setuptools.package-data]
+abplus_gym = ["catalog/*.json", "mod/*.lua", "web/*.html"]

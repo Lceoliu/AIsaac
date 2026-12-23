@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+# training runs, evaluations and replays
+runs/
+*.jsonl.gz
+# engine builds
+*.so
