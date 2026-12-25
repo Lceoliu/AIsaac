@@ -1,9 +1,10 @@
-# IsaacRL / AB+ Gym 0.2.0
+# IsaacRL / AB+ Gym 0.3.0.dev1
 
 把你自己手上的 Linux 版《以撒的结合：胎衣+》（Afterbirth+）包成标准 Gymnasium 环境：**单分支探索、多进程批量跑、从磁盘回放接管、同起点配对评测**。Docker 和本地 Python 调的是同一份环境代码，先用离线脚本验安装，再挂载游戏目录跑真机。
 
 | 你想做什么 | 入口 |
 | --- | --- |
+| 同帧比较动作、查看回放、导出 MP4 | [原版录像与交互回放](#replay) |
 | 不开游戏，先验安装和接口 | [check_api.py](../sdk/examples/check_api.py) |
 | 跑真机，测存读、分叉、S4 和双槽并发 | [smoke.py](../sdk/examples/smoke.py) |
 | 接自己的策略跑评测 | [Agent 示例](../sdk/examples/agent.py) · [评测协议](#benchmark) |
@@ -11,9 +12,9 @@
 
 > [!NOTE]
 > **四个版本号各管各的**
-> - 发行包：`isaacrl-abp==0.2.0`
+> - 源码开发版：`isaacrl-abp==0.3.0.dev1`（需要一起更新原生库、Lua 与 Python）
 > - Gymnasium 环境 ID：`IsaacRL/ABP-v0`
-> - 观测协议：`visible-v3 / 2026111803`
+> - 观测协议：`benchmark`（默认，visible-v3 / 2026111803）或 `full`（训练，2026122401）
 > - 评测协议：`IsaacBench v1`
 >
 > 老包 `abplus_gym` 的 180 动作接口保持原样，不和这版混在一起。要跑这里的 720 动作接口，请从 `sdk/` 目录安装，别在仓库根目录装；也别把研究工作树里同名的 `isaac_bridge` 塞进当前虚拟环境的搜索路径。
@@ -22,14 +23,11 @@
 
 ### Docker：两步跑通
 
-在 Linux/amd64 的 Bash 下执行。手里有发行镜像包就直接 `docker load`，没有就从源码根目录现建，二选一：
+在 Linux/amd64 的 Bash 下，从这份源码根目录构建开发镜像。旧的 0.2.0 镜像只支持冻结接口，不能只替换 Python 包。
 
 ```bash
-docker load -i isaacrl-abp-0.2.0-linux-amd64.tar.gz
-# 或者，在有 Dockerfile、sdk/、docs/ 的目录：
-# docker build --platform linux/amd64 -t isaacrl/abp:0.2.0 .
-
-IMAGE=isaacrl/abp:0.2.0
+IMAGE=isaacrl/abp:local-replay
+docker build --platform linux/amd64 -t "$IMAGE" .
 docker run --rm --network=none "$IMAGE"
 ```
 
@@ -57,7 +55,7 @@ RUN=(docker run --rm --init --network=none --read-only
 
 ### Linux 源码安装
 
-需要 Python 3.10–3.12、GCC、glibc 开发头文件、OpenGL/Mesa、OpenAL 和可用的 X 显示。机器上如果已经有编好的工具和运行副本，跳过 `setup_runtime.sh` 就行。建议单独开一个目录，别指到你平时玩游戏的安装目录或存档目录：
+需要 Python 3.10–3.12、GCC、glibc 开发头文件、OpenGL/Mesa、OpenAL 和可用的 X 显示。机器上如果已经有用本次源码编好的工具和运行副本，跳过 `setup_runtime.sh` 就行。建议单独开一个目录，别指到你平时玩游戏的安装目录或存档目录：
 
 ```bash
 python3 -m venv .venv
@@ -96,7 +94,61 @@ with closing(launch("solo", 28100)) as root, \
         b = env.step(10)
 ```
 
-`launch(name="gym", port=28100)` 起一个根游戏实例；同机跑多个时，名字和端口段别撞车。`IsaacEnv(instance, *, task="floor", horizon=512, scheduler=None)` 只管自己那一条游戏分支，不管根实例的生死——所以退出时按“**先关分支 → 再关调度器 → 最后关根实例**”的顺序来，`env.close()` 不会替你关 `root`。外面包了 Gymnasium wrapper 时，扩展方法从 `env.unwrapped` 上拿。
+`launch(name="gym", port=28100)` 起一个根游戏实例；同机跑多个时，名字和端口段别撞车。`IsaacEnv(instance, *, task="floor", horizon=512, scheduler=None, render_mode=None, observation="benchmark")` 只管自己那一条游戏分支，不管根实例的生死——所以退出时按“**先关分支 → 再关调度器 → 最后关根实例**”的顺序来，`env.close()` 不会替你关 `root`。外面包了 Gymnasium wrapper 时，扩展方法从 `env.unwrapped` 上拿。
+
+<a id="replay"></a>
+### 原版录像与交互回放
+
+| 模式 | 输出 | 时间粒度 |
+| --- | --- | --- |
+| `None`（默认） | 不录制，不导入播放器或启动编码器 | 正常采样 |
+| `web` | 固定网页读取观测轨迹，按需拼贴你本地的素材，可双轨对照 | 每次 reset / step，在 30 Hz 游戏时钟上对齐 |
+| `native` | 原版 Linux AB+ 窗口的 RGB、PNG 和无声 MP4，不加标记 | 每逻辑帧取第二次交换前的完整画面，30 fps |
+| `rgb_array` / `human` | 兼容旧版的观测示意图 / Tk 窗口，不是游戏截图 | 每次决策 |
+
+#### 用存档和动作录制原版画面
+
+```python
+from contextlib import closing
+from isaac_bridge.isaac_gym import IsaacEnv
+from isaac_bridge.runtime import launch
+
+with closing(launch("film", 28177, native=True)) as root:
+    with IsaacEnv(root, render_mode="native", observation="full",
+                  task="room", horizon=256) as env:
+        obs, info = env.reset(options={"state": "start.abps"})
+        for action in action_tape:  # 与采样时一致的 0..719 指令
+            obs, reward, term, trunc, info = env.step(action)
+            if term or trunc:
+                break
+        last = env.render()   # 最后一个真实画面，uint8[H,W,3]
+        env.save_replay("room.json.gz", label="A", case="room-57")
+        env.save_replay("room.mp4")
+```
+
+- 在同版 Linux 引擎运行，源码安装后重新编译原生库。需 X11 或 Xvfb、可用的 OpenGL 和 PATH 上支持 libx264 的 FFmpeg。Docker 源码镜像已配置这些依赖，训练保持原有虚拟屏幕设置；录制时可给 docker run 添加 `-e ISAAC_XVFB_SCREEN=1280x720x24`。不要把绘制、读回和编码放进训练 worker。
+- 一路录像独占一个可绘制的根实例，普通 fork 不继承可用的 GL 上下文。可以用 `state`、`game_seed` 或带调度器的 `address`；地址从池中读取磁盘记录，不借用热分支。需要并排录制就在另一个根加载同一份 `env.save_state()`。分支、播放器和 MP4 都不是可恢复的存档。
+- 批量无 408 配置下，普通自然入口只在第 0 步之前发现游戏断开时重启一次，重新加载原记录。状态不符、策略执行后异常均上抛。
+- 长前缀按最多 128 条指令分块重放，保留全部绘制以重建房间缓存，核对 ABPS 的帧号和状态。恢复耗时随前缀增长。可用 `ISAAC_RENDER_THREADS` 设置录制进程的 Mesa 线程数（默认 8），不改变训练进程。前缀不写入视频，也不多走一步伪造首帧：reset 后 `render()` 返回 None，从第一个 step 起可读。写 `.png` 保存当前帧，写 `.mp4` 结束编码，继续录制要 reset。每步只暂存这一步的原始帧。
+- 区分两种验证：同输入下的游戏状态，以及两次渲染的原始 RGB。运行 `python sdk/examples/check_restore.py start.abps room.json.gz --frames 96`：销毁无画面根后，在两个新根分别载入存档，每次只请求一帧，逐帧核对游戏摘要、可见数据、房间、血量、伤害、随机状态和原始 RGB。报告第一个偏离点。此测试按每条指令实际跨度逐帧重发；它不代替原决策节奏下的轨迹比较。相同游戏状态不保证跨驱动或跨机器像素一致。
+
+#### 用固定网页查看、替换、对照轨迹
+
+```python
+from isaac_bridge.replay import Trace
+
+a = Trace.load("room.json.gz")
+a.html("review.html", compare="other.json.gz", assets="/local/resources/gfx")
+```
+
+```bash
+python -m isaac_bridge.replay a.json.gz b.json.gz --html review.html --assets /local/resources/gfx
+```
+
+- 无需先跑 native。普通根用 `IsaacEnv(root, render_mode="web")`，之后 `env.save_replay("review.html", assets=...)`；批量环境用 `record_slots` 选槽，再调用 `batch.save_replay(i, "review.html", assets=...)`。策略不需要感知播放器。Gymnasium wrapper 的扩展方法从 `env.unwrapped` 访问。
+- 双轨填同一个 case，时间用 `info["frames"]/30`，短的一侧停在终点。默认定位第一个不同指令。空格播放，方向键逐采样点，J/K 跳事件；悬停查实体，滚轮缩放、拖动平移、双击复位。时间线可切换高亮射击方向。拖入一到两个 `.json.gz` 即可换轨，离线打开需支持 DecompressionStream 的现代浏览器。
+- 模板只读取引擎给出的坐标、地形、事件与输入，不重新模拟、不插帧。箭头是下发指令，不是命中判定。贴图、背景、朝向和动画层是近似展示；无对应贴图的对象用标记。可另传 `animations=` 或 `--animations` 指向本地 XML 格式的 ANM2 目录。网页只携带生成时选出的本地贴图，换场景需要重新指定素材生成。省略 `assets` 只看数据标记。仓库和镜像不含游戏素材；含素材的网页和游戏录像请留在本地。
+- 旧的示意图导出保留兼容：安装 `python -m pip install -e "./sdk[replay]"` 后用 `Trace.load("a.json.gz").rgb_array()` 或 `.play()`（需要 Tk）。`Trace.export("a.mp4")` 画的是示意图；只有 `native` 环境的 `env.save_replay("a.mp4")` 录制游戏画面。
 
 ### 起点、任务与生命周期
 
@@ -134,7 +186,7 @@ shoot 0 停，1 上，2 右，3 下，4 左
 b/i/p/d 分别为炸弹、主动道具、药丸或卡牌、丢弃；0 不按，1 按下
 ```
 
-### 观测：`Dict(frame, length)`
+### 默认评测观测：`Dict(frame, length)`
 
 `frame` 是定长 `uint8[131072]` 缓冲区，`length` 是这一次实际有效的**字节数**（`0..131072`）。读的时候只看 `frame[:length]`。`decode(obs)` 接收单条有效观测，按 little-endian float32 解出来；返回数组可能直接共享原缓冲区。批量观测先切出某一行再解：`decode({k: v[i] for k, v in obs.items()})`。
 
@@ -149,6 +201,40 @@ b/i/p/d 分别为炸弹、主动道具、药丸或卡牌、丢弃；0 不按，1
 | `S` | `[s,24]` | 主动、饰品、口袋等槽位，含占用、选择、充能和可知标记 |
 
 具体的列名、单位和掩码以 [`P_SPEC / E_SPEC / N_SPEC / S_SPEC`](../sdk/isaac_bridge/schema_v3.py) 为准，注意区分“未知”和“已知为零”。训练策略时只用公开观测，别把内部游戏对象、随机数、种子、`info`、快照元数据或终局标签漏进输入。
+
+### 训练观测：`observation="full"`（2026122401）
+
+单环境和批量环境都要显式选 `full`。不传参数时仍是 `benchmark`，不改变 IsaacBench v1 的输入或成绩口径。两种模式共用动作、奖励和 `decode`；新观测不送进旧版定长策略打包器。
+
+```python
+from contextlib import closing
+import gymnasium as gym
+from isaac_bridge.runtime import launch
+from isaac_bridge.isaac_gym import ENV_ID, decode
+from isaac_bridge.batch_gym import IsaacBatch
+from isaac_bridge.schema_full import ICONS, resource_planes, resource_variants
+
+if __name__ == "__main__":
+    with closing(launch()) as root, gym.make(ENV_ID, instance=root, observation="full") as env:
+        obs, info = env.reset(options={"game_seed": 57})
+        state = decode(obs)
+        items = state["N"][:, :3]                 # owner, id, count
+        entities = state["E"]                     # 所有可见非玩家实体
+        known, icons = resource_planes(state["resources"])
+        can_revisit_for_key = icons[..., ICONS.index("key")]
+        hearts, chests = resource_variants(state["resources"])
+
+    with IsaacBatch(2, task="floor", profile=None, observation="full") as vec:
+        obs, _ = vec.reset(options={"starts": [{"game_seed": 57}, {"game_seed": 58}]})
+        rows = [decode({k: v[i] for k, v in obs.items()}) for i in range(2)]
+```
+
+- 单条 `frame` 是刚好 `length` 字节的 uint8 数组；批量 `frame` 是变长数组的 tuple，`length` 为每槽字节数。可用 `step_async/step_wait`、按槽 reset 和流式接口。常规帧走共享内存，超出 128 KiB 的部分由同槽消息传输并原样拼回。流式只读已返回的槽；`copy=False` 时重发该槽前要保存自用副本。死亡时 `length=0`，不要解码或补上一帧。
+- `P/local/E/N/S` 的列宽与上表一致，行数来自帧头。`N` 按身体和道具 ID 记录实际持有数量，重复件不丢；主动、饰品和口袋见 `S`。玩家在 `P`，其余所有可见实体（含效果）进 `E`，不按距离挑前 128 个。行序不是实体 ID。打包训练批次时拼接变长表并保留每样本偏移，不能再切前 K 行。
+- `canvas[y,x,2:5]` 为原生网格类型、变体、状态。帧尾新表 `grid_visual[16,28,2]` 为 `2*动画类别+播放位`、精灵帧；0 类别表示未知。保留每格，无 stride 降采样。机关看网格；机器和乞丐看 `E`：type=6、kind=11，按 variant 区分。第 13、50、51 列（从 0 起）是精灵帧、动画类别、播放位，动画有效看 `int(E[i,33]) & 8`。动画类别可能碰撞，不是实体身份。只返回可观察的变化，不提供下次掉落或隐藏道具 ID。
+- 另一张帧尾表 `resources[13,13]` 与 `minimap.reshape(13,13)` 对齐。仅已访问、可见且非当前房间显示。-1 未知（含隐藏地图），0 已知没图标；当前房间看实体。用 `resource_planes` 得到已知掩码与 11 个存在位，避免把 -1 当成全部资源。低 11 位依次为心、币、钥匙、炸弹、卡牌、底座、药丸、电池、箱袋、饰品、机器。位 11–14、15–17 为显示的心、箱袋图标，按 `HEART_ICONS/CHEST_ICONS` 解释，0 无细分类。按 AB+ 展开地图的优先级最多显示四个图标（房型也占位），不公开未显示的资源、数量和标价商品。多格房间重复同一图标，不要相加。
+- 存读和分叉仍用原 API。新 SDK 先按存档所属协议核对游戏状态，再按目标环境输出；不要拿 full 存档给旧 SDK 或当作 v1 评测输入。观测长度以 float32 精确表示的字数为界（64 MiB）；协议或原生布局不匹配、帧不完整均报错，不会静默回到有截断的模式。
+- 后端适配见 [schema_full.py](../sdk/isaac_bridge/schema_full.py) 的 `pack(backend, ...)`。接入方负责可见性并传入同名数组；`rep_plus` 使用 producer=2、每个身体 `P[:,64]=3`。实体保留原始 type/variant/subtype，道具保留家族、ID、所属身体和数量，`SLOT_FAMILY` 预留合成与特殊口袋。生产端编号仅供诊断。此接口不等于 Rep+ 引擎已接通，不能用 AB+ 原生布局读取另一版本。
 
 ### 环境奖励
 
@@ -167,11 +253,24 @@ r = damage - 0.75*hurt - 0.002
 
 ## 4. 批量环境（`IsaacBatch`）
 
-`IsaacBatch(n, *, port=28100, task="room", horizon=256, profile=NO_408, db=None, copy=True)` 底层基于 Gymnasium 的 `AsyncVectorEnv`（`spawn` 模式、共享观测内存、关闭自动 reset）。每个 worker 进程在第一次 `reset` 时才真正拉起自己的 AB+ 根实例（端口 `port+i`），避免把引擎起在主进程里撞上 CUDA 上下文。脚本入口记得写 `if __name__ == "__main__":`。
+`IsaacBatch(n, *, port=28100, task="room", horizon=256, profile=NO_408, db=None, copy=True, record_slots=(), observation="benchmark")` 底层基于 Gymnasium 的 `AsyncVectorEnv`（`spawn` 模式、共享观测内存、关闭自动 reset）。每个 worker 进程在第一次 `reset` 时才真正拉起自己的 AB+ 根实例（端口 `port+i`），避免把引擎起在主进程里撞上 CUDA 上下文。脚本入口记得写 `if __name__ == "__main__":`。
 
 > [!TIP]
 > **默认配置是为评测准备的，普通训练记得关掉**
 > `IsaacBatch` 默认 `task="room"`、`profile=NO_408`，方便评测直接开箱即用，所以它默认跑的是评测房间（移除了 408 号道具），不是普通新局。想做正常整层训练时，显式传 `task="floor", profile=None`，也别设评测用的环境变量。
+
+### 只看选定的并行槽位
+
+`IsaacBatch(n, record_slots=(0, 3), ...)` 只在父进程记录选中槽位，不给每个 worker 起窗口。默认 `record_slots=()`。同步、流式和 `reset_mask` 共用接口；只在该槽位结果已返回时读，下一次 reset 前取出记录。
+
+```python
+# 已在 batch.reset(...) / step(...) 或 receive(...) 收到槽位 i 的结果后
+rgb = batch.render(slot=i)
+batch.save_replay(i, "slot.json.gz", label="A", case=case_id)
+trace = batch.get_replay(i)  # reset 后此引用仍保留已完成的局
+```
+
+`batch.render()` 不指定槽位时，未选中或尚未返回初始观测的位置为 None。即使 copy=False，录到的历史也不依赖复用的共享缓冲区。长训建议只选少数槽位；也可以训练时只留起点和动作带，在独立进程重放时打开录制。
 
 ### 同步批次：一次喂给模型 N 行
 
@@ -193,7 +292,7 @@ if __name__ == "__main__":
 ```
 
 - `starts` 长度必须等于 `N`，每一项就是单环境 `reset` 的 `options`。带 `park=True` 会在该槽留一个活锚点；之后单独传 `{"reuse": True}` 就能从这个锚点重新冷接管（传新起点会替换掉旧锚点）。`reset_mask` 是 `bool[N]`，只重置为真的槽。
-- `step(actions)` 就是 `step_async` 接 `step_wait`。`obs["frame"]` 形状是 `uint8[N,131072]`，`length`、奖励和终止标记按槽排列；`info` 按键聚合成字典，条件字段是否存在看对应的 `_字段名` 掩码。
+- `step(actions)` 就是 `step_async` 接 `step_wait`。默认 `obs["frame"]` 形状是 `uint8[N,131072]`（`full` 时为 N 个变长数组），`length`、奖励和终止标记按槽排列；`info` 按键聚合成字典，条件字段是否存在看对应的 `_字段名` 掩码。
 - `copy=False` 直接暴露共享内存视图，别在下一次写入之后还继续持有旧视图。
 - `db=...` 传入 S4 SQLite 路径，每个 worker 会各自以只读方式打开，`options` 里配合 `address` 使用。注意评测 ZIP、训练标签库和 S4 库是三种不同的文件。
 

@@ -13,20 +13,23 @@ NATURAL=dict(CONTRACT,suite='IsaacBench/ABP-Natural-v1',metric='macro-seed',
 
 
 def load_entrance(instance,tape):
-    """Only a pre-policy stage-load timeout may be retried; never retry a mismatch or outcome."""
+    """Retry a lost root only before step zero. Never retry a mismatch or outcome."""
     import os
     from contextlib import closing
     from .bench_profile import init_profile
     from .disk_state import DiskState
     from .env import BridgeError
-    if not tape.events:
-        return DiskState.load_state(instance,tape)
-    for attempt in range(3):
+    attempts = 3 if tape.events else 2
+    for attempt in range(attempts):
         try:
-            stage=DiskState.load_state(instance,tape,alarm=8)
+            if not tape.events:
+                return DiskState.load_state(instance, tape)
+            stage = DiskState.load_state(instance, tape, alarm=8)
             break
-        except (BridgeError,TimeoutError) as exc:
-            if attempt==2 or (isinstance(exc,BridgeError) and str(exc)!='connection closed by game'):
+        except (BridgeError, TimeoutError) as exc:
+            lost = isinstance(exc, BridgeError) and str(exc) == 'connection closed by game'
+            stage_timeout = tape.events and isinstance(exc, TimeoutError)
+            if attempt + 1 == attempts or not (lost or stage_timeout):
                 raise
             print('relaunch root before step 0',tape.seed,repr(exc),flush=True)
             instance.relaunch()

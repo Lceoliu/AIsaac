@@ -103,6 +103,10 @@ class DiskState:
         self.map_shifted = False
 
     @classmethod
+    def _open(cls, instance, root, tape, alarm):
+        return cls(root.fork(lean=True, alarm=alarm, reseed=tape.reseed), tape)
+
+    @classmethod
     def start(cls, instance, seed, character=0, reseed=None, *, alarm=900):
         root = instance.env.bridge
         root.reset_mode = 'floor'
@@ -110,17 +114,26 @@ class DiskState:
         instance.reset(int(seed))
         if reseed is None:
             reseed = int(seed) % (2**31-1) + 1
-        clone = root.fork(lean=True, alarm=alarm, reseed=int(reseed))
         from .bench_profile import NO_408
-        game = cls(clone, Tape(int(seed), int(character), int(reseed)))
+        game = cls._open(instance, root, Tape(int(seed), int(character), int(reseed)), alarm)
         if getattr(instance,'profile',None)==NO_408:
             # The pool is rebuilt on every reset; forked descendants inherit it.
             game.no408 = True
-            answer = clone.lua("local p=Game():GetItemPool(); p:RemoveCollectible(408); return tostring(p:RemoveCollectible(408))")
+            answer = game.bridge.lua("local p=Game():GetItemPool(); p:RemoveCollectible(408); return tostring(p:RemoveCollectible(408))")
             if answer.strip()!='false':
                 game.close()
                 raise RuntimeError('408 still present in AB+ pool')
         return game
+
+    def set_full(self, enabled):
+        """Change the clone's observation only. Never advance game time or change the root."""
+        from .schema_full import is_full
+        if is_full(self.obs.visible_v3_frame) == enabled:
+            return
+        self.bridge.lua('ABP_GYM_FULL = ' + ('true' if enabled else 'false') + '; return "ok"')
+        self._observe()
+        if is_full(self.obs.visible_v3_frame) != enabled:
+            raise RuntimeError('full observation requires the matching native engine and Lua bridge')
 
     def _observe(self):
         from .abplus_lean import read_lean
@@ -232,7 +245,8 @@ return 'missing'
         b.update(o.inv.tobytes())
         b.update(o.map.tobytes())
         b.update(o.visible_v3_frame)
-        return ('m' if compact else '') + b.hexdigest()
+        from .schema_full import is_full
+        return ('F' if is_full(o.visible_v3_frame) else '') + ('m' if compact else '') + b.hexdigest()
 
     def save_state(self, path):
         self.tape.check = self._key()
@@ -288,7 +302,8 @@ return 'missing'
                 else:
                     raise ValueError(kind)
             game._replay(record.words[len(game.tape.words):])
-            actual = game._key(compact=record.check.startswith('m'))
+            game.set_full(record.check.startswith('F'))
+            actual = game._key(compact=record.check.startswith(('m','Fm')))
             if game.tape.frames != record.frames or actual != record.check:
                 raise StateMismatch(f'seed {record.seed}: state diverged at {game.tape.frames}/{record.frames} '
                                     f'frames ({actual} != {record.check})')

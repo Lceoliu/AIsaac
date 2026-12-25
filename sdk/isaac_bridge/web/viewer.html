@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Isaac Gym · 房间回放</title>
+<style>{{viewer.css}}</style>
+<body>
+<header>
+  <b><svg viewBox="0 0 24 24" fill="currentColor" width="23" height="23"><path d="M2 4h4v16H2zm6 0 12 8-12 8z"/></svg> ISAAC <i>/</i> GYM</b>
+  <span>房间回放</span>
+  <label class="open">打开轨迹 <input id="load" type="file" accept=".gz,.json" multiple hidden></label>
+</header>
+<main>
+  <nav><h1 id="title"></h1><span id="source"></span>
+    <label><input type="checkbox" id="aim" checked> 指令</label>
+    <label><input type="checkbox" id="path"> 轨迹</label>
+    <label><input type="checkbox" id="bounds"> 碰撞半径</label>
+    <button id="zoom" title="滚轮缩放 · 拖拽平移 · 双击复位">1×</button>
+  </nav>
+  <div id="notice" role="alert"></div>
+  <div id="stage"></div>
+  <section id="deck">
+    <div id="controls">
+      <button id="play" title="空格键">▶ 播放</button>
+      <button id="back" title="上个采样点 ←">❮</button>
+      <button id="next" title="下个采样点 →">❯</button>
+      <output id="time"></output><small id="total"></small><span id="frame"></span>
+      <select id="speed" aria-label="倍速">
+        <option value=".1">0.1×</option><option value=".25">0.25×</option>
+        <option value=".5">0.5×</option><option value="1" selected>1×</option>
+        <option value="2">2×</option><option value="4">4×</option>
+      </select>
+      <select id="filter" aria-label="时间线高亮">
+        <option value="2">高亮：右射</option><option value="4">高亮：左射</option>
+        <option value="1">高亮：上射</option><option value="3">高亮：下射</option>
+        <option value="0">高亮：松开</option>
+      </select>
+      <button id="split">跳到分歧</button><button id="prevEvent" title="上个事件 J">↑</button><button id="nextEvent" title="下个事件 K">↓ 事件</button>
+    </div>
+    <div id="rail"><canvas id="timeline"></canvas>
+      <input id="seek" type="range" min="0" value="0" aria-label="回放进度">
+    </div>
+    <div id="events"></div>
+  </section>
+  <footer>引擎观测拼贴 · 按实际采样点显示，不插帧<span>悬停检查实体　滚轮缩放　← → 单步　J / K 事件　空格 播放</span></footer>
+</main>
+<template id="lane">
+  <article>
+    <div class="heading"><b></b><strong></strong><button class="result" title="跳到结局"></button><small></small><em></em></div>
+    <canvas class="room" width="1200" height="720"></canvas>
+    <div class="stats"></div>
+    <div class="inspect"></div>
+  </article>
+</template>
+<script id="data" type="application/json">{{payload}}</script>
+<script>{{canvas.js}}</script>
+<script>{{viewer.js}}</script>
+</body></html>

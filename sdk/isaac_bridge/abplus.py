@@ -1299,6 +1299,13 @@ def launch_abplus(name: str, port: int, mode: str = "exact", bridge_lua: Optiona
     env = dict(os.environ)
     env.update({"ABP_PRELOAD": str(tools / "libabp_turbo.so"), "ABP_TURBO": "1", "ABP_LUA": str(lua),
                 "ISAAC_RL_PORT": str(port), "ISAAC_RL_PRIVILEGED": "0", "ISAAC_RL_ENGINE_VEL": "0"})
+    if mode == "render":
+        # Give independently launched replay roots the same clock origin.
+        env.setdefault("ABP_FIXED_TIME", "1700000000")
+        # A render root is never forked. Mesa can use worker threads here.
+        env["LP_NUM_THREADS"] = os.environ.get("ISAAC_RENDER_THREADS", "8")
+        for key in ("ABP_STUB_LIST", "ABP_NULLGL", "ABP_NULLGL_LIST", "ABP_X11CACHE"):
+            env.pop(key, None)
     env.update({k: v.format(tools=tools) for k, v in MODES[mode].items()})
     if fixed_time is not None:
         env["ABP_FIXED_TIME"] = str(fixed_time)

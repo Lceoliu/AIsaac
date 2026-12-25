@@ -281,15 +281,9 @@ PRICE_COINS = 15.0
 
 def price_columns(price):
     """Encode entity prices as policy features."""
-    if isinstance(price, np.ndarray):
-        p = price.astype(np.float32)
-        cols = [np.maximum(p, 0) / np.float32(PRICE_COINS), (p == -1) + 2 * (p == -2), p == -3, p != 0]
-        return np.stack([c.astype(np.float32) for c in cols], -1)
-    import torch
-    p = price.float()
-    cols = [p.clamp(min=0) / PRICE_COINS, (p == -1).float() + 2 * (p == -2).float(), (p == -3).float(),
-            (p != 0).float()]
-    return torch.stack(cols, -1)
+    p = np.asarray(price, dtype=np.float32)
+    cols = [np.maximum(p, 0) / np.float32(PRICE_COINS), (p == -1) + 2 * (p == -2), p == -3, p != 0]
+    return np.stack([c.astype(np.float32) for c in cols], -1)
 
 
 def black_half_hearts(soul, mask):
@@ -497,10 +491,10 @@ def write_visible(o, row):
     return v3
 
 
-def encode_row(o, st, row, t):
+def encode_row(o, st, row, t, *, visible=True, events_only=False):
     """Write the lean observation `o` into row (a length-1 view of a ROW array). Sets everything but episode, seed,
     group and first. Returns the done code."""
-    v3 = write_visible(o, row)
+    v3 = visible and write_visible(o, row)
     p = o.players[0]
     px, py = float(p['x']), float(p['y'])
     room = o.room
@@ -508,6 +502,10 @@ def encode_row(o, st, row, t):
     tlx, tly, brx, bry = room[8:12]
     w, h = max(brx - tlx, 1.0), max(bry - tly, 1.0)
     units = p['hearts'] + p['soul'] + p['eternal'] + 2 * p['bone']
+    if events_only:
+        # The full Gym wire already supplies the observation. Do not build the
+        # legacy player/entity/map tensors just to read four transition fields.
+        return _events(o,st,row,t,p,units,room,inv_events,v3)
     row['player'][0] = (
         (px - tlx) / w, (py - tly) / h, p['vx'] / 10, p['vy'] / 10, p['hearts'] / 12, p['soul'] / 12,
         p['max_hearts'] / 12, units / 12, min(p['bombs'], 10) / 10, min(p['keys'], 10) / 10, min(p['coins'], 50) / 50,
@@ -522,7 +520,8 @@ def encode_row(o, st, row, t):
     weapons = int(p['weapons'])
     row['pcharge'][0] = (min(p['charge'], 120) / 60, min(p['charge'] / max(p['fire_delay_max'], 1.0), 3.0) / 3) + \
         tuple(float((weapons >> w) & 1) for w in range(1, 11))
-    row['pchar'] = min(max(int(p['ptype']), 0), N_CHAR - 1)
+    row['pchar'] = min(max(int(p['ptype']), 0), N_CHAR - 1)   # 2026-10-08 (abp_row_encode version 6)
+    # 2026-10-16 (B35, abp_row_encode version 7): the heart split and the room's type
     row['phearts'][0] = (black_half_hearts(p['soul'], p['black']) / 12, p['eternal'], p['bone'] / 6)
     row['room_type'] = min(max(int(room[0]), 0), N_ROOM_TYPE - 1)
     e = o.entities
@@ -550,7 +549,7 @@ def encode_row(o, st, row, t):
         out[:n, 25], out[:n, 26] = (flags >> 2) & 1, (flags >> 3) & 1
         out[:n, 27], out[:n, 28], out[:n, 29] = e['hp'], e['height'] / 30, e['fall'] / 10
         out[:n, 30], out[:n, 31], out[:n, 32] = e['scale'], e['anim'] / 8, e['flip']
-
+        # 2026-10-08 (abp-0.2.16): flag and laser columns (abp_turbo.c abp_row_encode version 5)
         word = e['tflags']
         if word.any():
             masks = np.where((kind == 2)[:, None], PROJ_FLAG_MASKS[None], TEAR_FLAG_MASKS[None])
@@ -566,7 +565,7 @@ def encode_row(o, st, row, t):
         ids[:n, 0] = np.clip(e['type'], 0, 1023)
         ids[:n, 1] = e['variant'] % 1024
         ids[:n, 2] = e['subtype'] % 256
-        row['ent_price'][0][:n, 0] = np.clip(e['price'], -32768, 32767)
+        row['ent_price'][0][:n, 0] = np.clip(e['price'], -32768, 32767)   # 2026-10-16 (B35)
         if st.items:   # abp_turbo.c abp_row_encode's ent_item
             pickup = e['type'] == 5
             it = row['ent_item'][0]
@@ -604,9 +603,13 @@ def encode_row(o, st, row, t):
     r = int(round((py - st.origin[1]) / CELL))
     col, r = min(max(col, 0), GRID[2] - 1), min(max(r, 0), GRID[1] - 1)
     row['patch'] = st.padded[:, r:r + PATCH, col:col + PATCH]
+    return _events(o,st,row,t,p,units,room,inv_events,v3)
+
+
+def _events(o,st,row,t,p,units,room,inv_events,v3):
     events = 0
     room_idx = room[4]
-
+    # (2026-11-20) Glowing Hour Glass restores since the record before (the bridge's count block; None: not sent)
     rw = getattr(o, 'rewinds', None) if st.rewind_on else None
     rewound = 0
     if rw is not None:
@@ -616,7 +619,7 @@ def encode_row(o, st, row, t):
     if rewound:   # the game went back to its last store: so does what a rewind restores here
         _restore(st)
         st.rewinds += rewound
-
+    # a run's next floor (2026-10-06): a room change even where the new start room has the old room's index
     next_floor = st.run and st.stage0 is not None and room[5] != st.stage0
     if next_floor:
         if st.rewind_on and not rewound:   # StartStageTransition stores GHG state on the floor left
@@ -642,17 +645,17 @@ def encode_row(o, st, row, t):
     if next_floor:   # the floor's exit reached: an event of its own, not a new room of the old floor
         events = (events & ~EV_NEW_ROOM) | EV_EXIT
         st.stage0 = room[5]
-    if rewound:
+    if rewound:   # (2026-11-20) the rewind's own step: no event, no hurt, no damage (its jumps are not this timeline's)
         events = 0
         row['hurt'] = row['damage'] = 0.0
-    elif st.nohit_on:
+    elif st.nohit_on:   # (2026-11-19) EV_NOHIT
         events = nohit_step(st, room_idx, next_floor, float(row['hurt'][0]), float(row['damage'][0]),
                             float(o.monsters_hp), events)
     changed = st.room is not None and (room_idx != st.room or next_floor)
     st.room, st.was_clear = room_idx, bool(o.clear)
     row['events'] = events
     st.previous = (o.damage_taken, o.monsters_hp)
-
+    # (2026-11-20) the rewind field (bit 7: a checkpoint -- a room or floor change, not a rewind)
     row['rewind'] = (rewound | (REWIND_CHECKPOINT if changed and not rewound else 0)) if st.rewind_on else 0
     if st.floor:
         if st.stage0 is None:
@@ -677,7 +680,7 @@ def encode_row(o, st, row, t):
                 st.progress_t = t
         elif events or row['damage'][0] > 0:   # a new room, a cleared room, or a monster hurt during the step
             st.progress_t = t
-        if st.stall_pickups and not st.stall_first:
+        if st.stall_pickups and not st.stall_first:   # B40: or a resource gained (coins, keys, bombs, health units; abp_row_encode the same)
             res = (float(p['coins']), float(p['keys']), float(p['bombs']), float(units))
             if st.prev_res is not None and any(a > b for a, b in zip(res, st.prev_res)):
                 st.progress_t = t
@@ -695,7 +698,7 @@ def encode_row(o, st, row, t):
         v3_backfill_stall(row, min((t - st.progress_t) / st.stall, 1.0) if known else 0.0, 1.0 if known else 0.0)
     row['t'], row['done'] = t, done
     if st.items or st.run:
-
+        # (2026-11-20) a rewind's step: its inventory jumps are not events; the use of the hour glass is (EV_ACTIVE)
         _items_step(st, row, room[5], float(p['active']), float(p['active_charge']),
                     EV_ACTIVE if rewound else inv_events)
     return done
@@ -827,23 +830,6 @@ _LIBS = {}
 def _address(b):
     """The address of a bytes object's buffer (no copy)."""
     return ctypes.cast(ctypes.c_char_p(b), ctypes.c_void_p).value
-
-
-_TORCH_WARNED = []
-
-
-def check_worker_torch(index):
-    """Report whether the sampling worker has imported PyTorch."""
-    if 'torch' not in sys.modules:
-        return 0
-    if not _TORCH_WARNED:
-        _TORCH_WARNED.append(1)
-        try:
-            print(f'tok worker {index}: WARNING torch was loaded in this worker process (a worker-side import of a '
-                  f'torch module: about 220 MB more; progress worker_torch)', file=sys.stderr, flush=True)
-        except (OSError, ValueError):
-            pass
-    return 1
 
 
 class FastRowFatal(_VP.VisibleV3Fatal):

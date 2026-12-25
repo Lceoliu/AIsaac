@@ -30,6 +30,9 @@ class BridgeErrorReply(BridgeError):
         super().__init__(reply.get("msg", "error"))
         self.reply = reply
 
+    def __reduce__(self):
+        return type(self), (self.reply,)
+
 
 @dataclass
 class Action:

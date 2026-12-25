@@ -6,7 +6,7 @@ RUN sed -i -e "s|http://archive.ubuntu.com/ubuntu|${UBUNTU_MIRROR}|g" \
            -e "s|http://security.ubuntu.com/ubuntu|${UBUNTU_MIRROR}|g" /etc/apt/sources.list \
  && apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    python3 ca-certificates xvfb xauth libgl1-mesa-dri libgl1 libglu1-mesa libopenal1 \
+    python3 ca-certificates ffmpeg xvfb xauth libgl1-mesa-dri libgl1 libglu1-mesa libopenal1 \
     libx11-6 libxi6 libxrandr2 libxxf86vm1 libxtst6 libxinerama1 libxcursor1 \
  && rm -rf /var/lib/apt/lists/*
 
@@ -17,7 +17,7 @@ RUN apt-get -o Acquire::Retries=2 -o APT::Update::Error-Mode=any update \
 ARG PYPI_URL=https://pypi.org/simple
 ENV PIP_INDEX_URL=${PYPI_URL} PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
 RUN python3 -m pip install --timeout 45 --retries 2 --only-binary=:all: --target=/opt/python \
-    numpy==1.26.4 gymnasium==1.2.3 cloudpickle==3.1.2 Farama-Notifications==0.0.6 typing-extensions==4.15.0
+    pillow==11.3.0 numpy==1.26.4 gymnasium==1.2.3 cloudpickle==3.1.2 Farama-Notifications==0.0.6 typing-extensions==4.15.0
 
 WORKDIR /build
 COPY sdk/engine/ ./

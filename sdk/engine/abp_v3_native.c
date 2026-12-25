@@ -87,11 +87,75 @@ typedef struct {
 } v3_room;
 
 // the hazard effects of visible_v3_raw's v3_cells: visible effects (type 1000) with CollisionDamage > 0
-#define V3_HAZARD_CAP 256
-static const void *v3_hazards[V3_HAZARD_CAP];
+#define FULL_WORD 122401
+#define FULL_GRID (ABP_V3_CANVAS_H * ABP_V3_CANVAS_W * 2)
+#define FULL_MAP (ABP_V3_MAP_SIDE * ABP_V3_MAP_SIDE)
 
 // Stage 1: the room canvas (canvas[16][28][5], zero outside the grid) as visible_producer packs v3_cells / doors.
-static const char *v3_canvas(const v3_room *r, float *canvas) {
+static unsigned full_animation(const void *spr) {
+    const char *const *anim = FIELD(const char *const *, spr, 0x18);
+    if (!anim || !*anim || !**anim) return 0;
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)*anim; *p; ++p)
+        h = (h ^ *p) * 16777619u;
+    return 1 + h % 4095;
+}
+
+static int full_icons(const void *level, int index, int room_type) {
+    const void *desc = G1(const void *, L_ROOM_BY_IDX, level, index);
+    if (!desc || !FIELD(uint32_t, desc, DESC_VISITED)) return -1;
+    const unsigned char *it = FIELD(const unsigned char *, desc, 0x88);
+    const unsigned char *end = FIELD(const unsigned char *, desc, 0x90);
+    unsigned mask = 0, heart = 0, chest = 0;
+    for (; it != end; it += 0x58) {
+        int type = FIELD(int32_t, it, 0);
+        if (type == 6) mask |= 1u << 10;
+        if (type != 5 || FIELD(int32_t, it, 20) != 0) continue;  // not a free pickup
+        int v = FIELD(int32_t, it, 4);
+        switch (v) {
+        case 10: {
+            static const unsigned hearts[] = {2, 2, 1, 5, 9, 2, 6, 8, 3, 2, 4, 7};
+            unsigned subtype = FIELD(uint32_t, it, 8);
+            unsigned icon = subtype < sizeof hearts / sizeof hearts[0] ? hearts[subtype] : 2;
+            if (heart < icon) heart = icon;
+            mask |= 1u;
+            break;
+        }
+        case 20:  mask |= 1u << 1; break;  // coin
+        case 30:  mask |= 1u << 2; break;  // key
+        case 40:  mask |= 1u << 3; break;  // bomb
+        case 300: mask |= 1u << 4; break;  // card
+        case 100: mask |= 1u << 5; break;  // pedestal
+        case 70:  mask |= 1u << 6; break;  // pill
+        case 90:  mask |= 1u << 7; break;  // battery
+        case 50: case 51: case 52: case 53: case 54: case 60: case 69: case 360: {
+            unsigned icon = v == 52 ? 1 : v == 51 ? 2 : v == 69 ? 3 : v == 360 ? 5 :
+                            v == 53 ? 6 : v == 60 ? 7 : 4;
+            if (chest < icon) chest = icon;
+            mask |= 1u << 8;
+            break;
+        }
+        case 350: mask |= 1u << 9; break;  // trinket
+        }
+    }
+    int type_icon = room_type == 2 || (room_type >= 4 && room_type <= 13) ||
+                    room_type == 15 || (room_type >= 18 && room_type <= 21);
+    int slots = 4 - (type_icon);
+    static const unsigned priority[] = {0, 5, 9, 8, 4, 6, 2, 3, 1, 7, 10};
+    unsigned icons = 0;
+    for (unsigned i = 0; i < sizeof priority / sizeof priority[0] && slots; ++i) {
+        unsigned bit = 1u << priority[i];
+        if (mask & bit) { icons |= bit; --slots; }
+    }
+    if (icons & 1u) icons |= heart << 11;
+    if (icons & (1u << 8)) icons |= chest << 15;
+    return (int)icons;
+}
+
+static size_t v3_hazard_cap;
+static const void **v3_hazards;
+
+static const char *v3_canvas(const v3_room *r, float *canvas, float *visual) {
     const void *room = r->room;
     // the hazard effects (the order does not matter: any one within reach sets the bit)
     int n_haz = 0;
@@ -102,7 +166,14 @@ static const char *v3_canvas(const v3_room *r, float *canvas) {
         const void *e = ((const void *const *)list)[k];
         if (!e || G0(int, E_TYPE, e) != 1000 || !gbool(FN(E_VISIBLE), e)) continue;
         if (!(G0(float, E_CDMG, e) > 0)) continue;
-        if (n_haz == V3_HAZARD_CAP) return "v3: too many hazard effects";
+        if (!visual && n_haz == 256) return "v3: too many hazard effects";  // v1 contract
+        if ((size_t)n_haz == v3_hazard_cap) {
+            size_t cap = v3_hazard_cap ? 2 * v3_hazard_cap : 32;
+            const void **a = realloc(v3_hazards, cap * sizeof *a);
+            if (!a) abort();
+            v3_hazards = a;
+            v3_hazard_cap = cap;
+        }
         v3_hazards[n_haz++] = e;
     }
     uint32_t w0[ABP_V3_ABP_GRID_CELLS], w1[ABP_V3_ABP_GRID_CELLS];
@@ -119,6 +190,15 @@ static const char *v3_canvas(const v3_room *r, float *canvas) {
             if (gt == 16 && (int)G0(uint32_t, GE_VARIANT, g) == 7) gt = 15;      // a hidden door: seen as a wall
             else if (gt != 0 && gt != 1) { gv = (int)G0(uint32_t, GE_VARIANT, g); gs = (int)((uint32_t (*)(const void *))V3FN(V3_GE_STATE))(g); }
             else gt = 0;
+        }
+        if (visual && gt && gt != 15 && gt != 16 && i < r->gw * r->gh) {
+            const void *spr = (const unsigned char *)g + 0x48;
+            float *cell = visual + 2 * (i / r->gw * ABP_V3_CANVAS_W + i % r->gw);
+            unsigned anim = full_animation(spr);
+            if (anim) {
+                cell[0] = (float)(2 * anim + !!FIELD(uint8_t, spr, 0x224));
+                cell[1] = (float)G0(int, ANM2_FRAME, spr);
+            }
         }
         int pit = collision == 1;
         int solid = collision != 0 && !pit;
@@ -373,7 +453,7 @@ static void v3_words16(float *dst, uint64_t v, int n) {
 }
 
 // The entities sent, in priority order (at most CAP); their count in *n_out, the dropped per class in overflow[5].
-static const char *v3_select(const v3_room *r, const v3_body_t *bodies, int n_bodies, int *n_out, int overflow[5]) {
+static const char *v3_select(const v3_room *r, const v3_body_t *bodies, int n_bodies, int *n_out, int overflow[5], int full) {
     uintptr_t list = FIELD(uintptr_t, r->room, ROOM_ENTITIES);
     uint32_t count = FIELD(uint32_t, r->room, ROOM_ENTITY_COUNT);
     if (count && !list) return "v3: no room entity list";
@@ -389,6 +469,10 @@ static const char *v3_select(const v3_room *r, const v3_body_t *bodies, int n_bo
         if (!e) continue;
         int t = G0(int, E_TYPE, e);
         if (t == 1 || !gbool(FN(E_VISIBLE), e)) continue;
+        if (full) {
+            v3_ents[n++].e = e;
+            continue;
+        }
         float cdmg = G0(float, E_CDMG, e);
 
         if (t == 1000 && v3_is_decorative((int)G0(uint32_t, E_VARIANT, e)) && cdmg == 0 && G0(int, E_ECC, e) == 0)
@@ -412,8 +496,9 @@ static const char *v3_select(const v3_room *r, const v3_body_t *bodies, int n_bo
         v3_ents[n].e = e; v3_ents[n].prio = v3_prio(kind, t, f, cdmg); v3_ents[n].dist = best; v3_ents[n].idx = n;
         n++;
     }
-    qsort(v3_ents, (size_t)n, sizeof *v3_ents, v3_ent_cmp);
     for (int c = 0; c < 5; c++) overflow[c] = 0;
+    if (full) { *n_out = n; return NULL; }
+    qsort(v3_ents, (size_t)n, sizeof *v3_ents, v3_ent_cmp);
     for (int k = ABP_V3_CAP_ENTITY; k < n; k++) overflow[v3_ents[k].prio]++;
     *n_out = n < ABP_V3_CAP_ENTITY ? n : ABP_V3_CAP_ENTITY;
     return NULL;
@@ -423,7 +508,7 @@ static const char *v3_select(const v3_room *r, const v3_body_t *bodies, int n_bo
 static const unsigned char *v3_lasers;
 static size_t v3_lasers_len;
 
-static const char *v3_entity_row(const v3_room *r, const void *e, uint32_t curses, float *E) {
+static const char *v3_entity_row(const v3_room *r, const void *e, uint32_t curses, float *E, int full) {
     int t = G0(int, E_TYPE, e);
     const void *npc;
     int kind = v3_kind(e, t, &npc);
@@ -513,6 +598,15 @@ static const char *v3_entity_row(const v3_room *r, const void *e, uint32_t curse
     }
     E[ABP_V3_E_SUBTYPE] = (float)subtype;
     E[ABP_V3_E_IDENTITY_KNOWN] = (float)identity_known;
+    if (full) {
+        if (t == 6) E[ABP_V3_E_KIND] = 11;   // machine or beggar, variant retains the subtype
+        unsigned anim = identity_known ? full_animation(spr) : 0;
+        if (anim) {
+            E[ABP_V3_E_ANIM_ID] = (float)anim;
+            E[51] = !!FIELD(uint8_t, spr, 0x224);
+            flags_known |= 8;
+        }
+    }
     E[ABP_V3_E_FLAGS_KNOWN] = (float)flags_known;
     const char *const *names = t == 20 ? V3_ANIM_MONSTRO : t == 4 ? V3_ANIM_BOMB : NULL;
     int n_names = t == 20 ? 6 : t == 4 ? 3 : 0;
@@ -577,7 +671,7 @@ static v3_srow *v3_slot_add(size_t *n, int owner, int family, int slot) {
     return r;
 }
 
-static const char *v3_items(const v3_room *r, const v3_body_t *bodies, int n_bodies, size_t *n_inv, size_t *n_slots) {
+static const char *v3_items(const v3_room *r, const v3_body_t *bodies, int n_bodies, size_t *n_inv, size_t *n_slots, int full) {
     const void *config = ((const void *(*)(void))VFN(V_ITEMCONFIG))();
     const void *pool = ((const void *(*)(const void *))VFN(V_ITEMPOOL))((const void *)r->game);
     if (!config || !pool) return "v3: no item config or pool";
@@ -586,6 +680,7 @@ static const char *v3_items(const v3_room *r, const v3_body_t *bodies, int n_bod
     if (!colls || !*(const char *const *)colls ||
         *(const char *const *)((const char *)colls + 8) < *(const char *const *)colls) return "v3: no collectible list";
     long size = (long)((*(const char *const *)((const char *)colls + 8) - *(const char *const *)colls) / (ptrdiff_t)sizeof(void *));
+    if (full && size > ABP_V3_ABP_COLLECTIBLES) return "full: collectible table exceeds AB+ layout";
     if (size > ABP_V3_ABP_COLLECTIBLES) size = ABP_V3_ABP_COLLECTIBLES;   // (GetCollectibleNum: no bounds check)
     *n_inv = *n_slots = 0;
     for (int b = 0; b < n_bodies; b++) {
@@ -616,6 +711,7 @@ static const char *v3_items(const v3_room *r, const v3_body_t *bodies, int n_bod
             c->v[ABP_V3_S_BATTERY] = (float)*(const int32_t *)(sec + 8);
         }
         int max_tr = ((int (*)(const void *))VFN(V_MAX_TRINKETS))(p);
+        if (full && max_tr > ABP_V3_ABP_TRINKET_SLOTS) return "full: unsupported AB+ trinket layout";
         if (max_tr > ABP_V3_ABP_TRINKET_SLOTS) max_tr = ABP_V3_ABP_TRINKET_SLOTS;
         for (int slot = 0; slot < max_tr; slot++) {
             int id = ((int (*)(const void *, unsigned))VFN(V_TRINKET))(p, (unsigned)slot);
@@ -624,6 +720,7 @@ static const char *v3_items(const v3_room *r, const v3_body_t *bodies, int n_bod
             t->v[ABP_V3_S_GOLDEN] = (id & 0x8000) != 0; t->v[ABP_V3_S_CHARGE_KNOWN] = 0;
         }
         int max_pk = ((int (*)(const void *))VFN(V_MAX_POCKET))(p);
+        if (full && max_pk > ABP_V3_ABP_POCKET_SLOTS) return "full: unsupported AB+ pocket layout";
         if (max_pk > ABP_V3_ABP_POCKET_SLOTS) max_pk = ABP_V3_ABP_POCKET_SLOTS;
         for (int slot = 0; slot < max_pk; slot++) {
             int pill = ((int (*)(const void *, int))VFN(V_PILL))(p, slot), card = ((int (*)(const void *, int))VFN(V_CARD))(p, slot);
@@ -645,9 +742,10 @@ static const char *v3_items(const v3_room *r, const v3_body_t *bodies, int n_bod
 // Stage 5: the minimap from the bridge's room list (visible_v3_raw's v3_map: the Lua code packs it, 6 bytes a room:
 // GridIndex, Shape, the icon code, visited, clear, current), as observation_frame_v3 writes it: the cells the room
 // occupies (the header's ABP_V3_MAP_SHAPE_CELLS, from the engine; another shape: its cell 0).
-static const char *v3_minimap(const unsigned char *map, size_t len, float *minimap) {
-    if (len % 6) return "v3: map block";
-    for (size_t at = 0; at < len; at += 6) {
+static const char *v3_minimap(const unsigned char *map, size_t len, float *minimap, const void *level, float *icons) {
+    size_t stride = icons ? 7 : 6;   // full: Lua appends the renderer room-icon flag
+    if (len % stride) return "v3: map block";
+    for (size_t at = 0; at < len; at += stride) {
         int gi = map[at], shape = map[at + 1];
         uint32_t w = 0;
         if (v3_bits(&w, 1, ABP_V3_MAP_SHOWN_SHIFT, ABP_V3_MAP_SHOWN_BITS) ||
@@ -656,20 +754,26 @@ static const char *v3_minimap(const unsigned char *map, size_t len, float *minim
             v3_bits(&w, map[at + 5], ABP_V3_MAP_CURRENT_SHIFT, ABP_V3_MAP_CURRENT_BITS) ||
             v3_bits(&w, map[at + 2], ABP_V3_MAP_ICON_SHIFT, ABP_V3_MAP_ICON_BITS))
             return "v3: a map bit does not fit";
+        int resources = -1;
+        if (icons && map[at + 3] && !map[at + 5] && gi < FULL_MAP)
+            resources = full_icons(level, gi, map[at + 6] ? map[at + 2] : 0);
         int cells[4] = {0, -1, -1, -1};
         if (shape >= 0 && shape < ABP_V3_MAP_SHAPES && ABP_V3_MAP_SHAPE_CELLS[shape][0] >= 0)
             for (int k = 0; k < 4; k++) cells[k] = ABP_V3_MAP_SHAPE_CELLS[shape][k];
         for (int k = 0; k < 4; k++) {
             if (cells[k] < 0) continue;
             int j = gi + cells[k];
-            if (j >= 0 && j < ABP_V3_MAP_SIDE * ABP_V3_MAP_SIDE) minimap[j] = (float)w;
+            if (j >= 0 && j < FULL_MAP) {
+                minimap[j] = (float)w;
+                if (icons) icons[j] = (float)resources;
+            }
         }
     }
     return NULL;
 }
 
 // The frame into v3_buf; its size in floats in *n_floats. NULL, or why the Lua block is sent instead.
-static const char *v3_build(const unsigned char *map, size_t map_len, size_t *n_floats) {
+static const char *v3_build(const unsigned char *map, size_t map_len, size_t *n_floats, int full) {
     v3_room r;
     r.game = obs_game();
     r.room = r.game ? G0(const void *, G_ROOM, (const void *)r.game) : NULL;
@@ -690,15 +794,18 @@ static const char *v3_build(const unsigned char *map, size_t map_len, size_t *n_
     for (int i = 0; i < p; i++)   // (v3_body_row reads each body's sprite frame)
         if (!G0(const void *, E_SPRITE, bodies[i].p)) return "v3: a body without a sprite";
     int e = 0, overflow[5];
-    const char *sel = v3_select(&r, bodies, p, &e, overflow);
+    const char *sel = v3_select(&r, bodies, p, &e, overflow, full);
     if (sel) return sel;
     size_t n_inv = 0, n_slots = 0;
-    const char *it = v3_items(&r, bodies, p, &n_inv, &n_slots);
+    const char *it = v3_items(&r, bodies, p, &n_inv, &n_slots, full);
     if (it) return it;
     int n = (int)n_inv, s = (int)n_slots;
     size_t total = (size_t)ABP_V3_FIXED + (size_t)p * (ABP_V3_PF + ABP_V3_LOCAL) + (size_t)e * ABP_V3_EF +
                    (size_t)n * ABP_V3_NF + (size_t)s * ABP_V3_SF;
-    if (total * 4 > ABP_V3_FRAME_BYTES) return "v3: frame past the byte budget";
+    if (full) {
+        total += FULL_GRID + FULL_MAP;
+        if (total > (1u << 24)) return "full: size exceeds exact float32 header range";
+    } else if (total * 4 > ABP_V3_FRAME_BYTES) return "v3: frame past the byte budget";
     if (total > v3_cap) {
         float *b = realloc(v3_buf, total * sizeof *b);
         if (!b) abort();
@@ -708,10 +815,12 @@ static const char *v3_build(const unsigned char *map, size_t map_len, size_t *n_
     memset(v3_buf, 0, total * sizeof *v3_buf);
     float *h = v3_buf;
     h[ABP_V3_H_MAGIC] = ABP_V3_MAGIC; h[ABP_V3_H_SIZE] = (float)total; h[ABP_V3_H_P] = (float)p; h[ABP_V3_H_E] = (float)e;
-    h[ABP_V3_H_N] = (float)n; h[ABP_V3_H_S] = (float)s; h[ABP_V3_H_VERSION] = ABP_V3_VERSION_WORD;
+    h[ABP_V3_H_N] = (float)n; h[ABP_V3_H_S] = (float)s; h[ABP_V3_H_VERSION] = full ? FULL_WORD : ABP_V3_VERSION_WORD;
     h[ABP_V3_H_PRODUCER] = ABP_V3_PRODUCER_ABPLUS;
     float *canvas = v3_buf + ABP_V3_HEADER;
-    const char *why = v3_canvas(&r, canvas);
+    float *icons = full ? v3_buf + total - FULL_MAP : NULL;
+    if (full) for (int i = 0; i < FULL_MAP; i++) icons[i] = -1;
+    const char *why = v3_canvas(&r, canvas, full ? icons - FULL_GRID : NULL);
     if (why) return why;
     int stage = G0(int, L_STAGE, r.level), stage_type = ((int (*)(const void *))V3FN(V3_STAGE_TYPE))(r.level);
     int difficulty = ((int (*)(const void *))V3FN(V3_DIFFICULTY))((const void *)r.game);
@@ -728,13 +837,13 @@ static const char *v3_build(const unsigned char *map, size_t map_len, size_t *n_
     }
     float *E = local + (size_t)p * ABP_V3_LOCAL;
     for (int i = 0; i < e; i++) {
-        why = v3_entity_row(&r, v3_ents[i].e, curses, E + (size_t)i * ABP_V3_EF);
+        why = v3_entity_row(&r, v3_ents[i].e, curses, E + (size_t)i * ABP_V3_EF, full);
         if (why) return why;
     }
     float *N = E + (size_t)e * ABP_V3_EF, *S = N + (size_t)n * ABP_V3_NF;
     for (int i = 0; i < n; i++) memcpy(N + (size_t)i * ABP_V3_NF, v3_inv[i].v, sizeof v3_inv[i].v);
     for (int i = 0; i < s; i++) memcpy(S + (size_t)i * ABP_V3_SF, v3_slots[i].v, sizeof v3_slots[i].v);
-    why = v3_minimap(map, map_len, canvas + (size_t)ABP_V3_CANVAS_H * ABP_V3_CANVAS_W * ABP_V3_ROOM_WORDS);
+    why = v3_minimap(map, map_len, canvas + (size_t)ABP_V3_CANVAS_H * ABP_V3_CANVAS_W * ABP_V3_ROOM_WORDS, r.level, icons);
     if (why) return why;
     *n_floats = total;
     return NULL;
@@ -747,7 +856,10 @@ static int v3_lua(lua_State *L) {
     if (!map) return obs_fallback(L, "v3: no map block");
     v3_lasers = (const unsigned char *)((const char *(*)(lua_State *, int, size_t *))V3FN(V3_TOLSTRING))(L, 2, &v3_lasers_len);
     if (!v3_lasers) v3_lasers_len = 0;
-    const char *why = v3_build(map, map_len, &n);
+    size_t mode_len = 0;
+    const char *mode = ((const char *(*)(lua_State *, int, size_t *))V3FN(V3_TOLSTRING))(L, 3, &mode_len);
+    int full = mode && mode_len == 4 && !memcmp(mode, "full", 4);
+    const char *why = v3_build(map, map_len, &n, full);
     if (why) {
         v3_fallbacks++;
         snprintf(v3_last_fallback, sizeof v3_last_fallback, "%s", why);

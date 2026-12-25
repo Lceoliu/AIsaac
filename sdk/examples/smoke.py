@@ -14,6 +14,8 @@ from isaac_bridge.disk_state import Tape
 from isaac_bridge.entry_pool import build_id
 from isaac_bridge.isaac_gym import ENV_ID, decode
 from isaac_bridge.runtime import launch
+from isaac_bridge.schema_v3 import FRAME_BYTES
+from isaac_bridge.schema_full import ICON_BITS
 
 
 def single():
@@ -52,6 +54,44 @@ def single():
             print("single OK | saved bytes", state.stat().st_size, "| live fork == fresh root replay", actual[4])
 
 
+def full():
+    """Run fixtures only on disposable branches. Policies use reset/step/decode, never Lua."""
+    with closing(launch("visible", 28112)) as root, gym.make(ENV_ID, instance=root, observation="full") as env:
+        start = {"game_seed": 57}
+        obs, _ = env.reset(options=start)
+        assert env.observation_space.contains(obs)
+        lua = env.unwrapped.game.bridge.lua
+        lua("""
+            local r=Game():GetRoom()
+            assert(r:SpawnGridEntity(82,20,0,202,0))
+            Isaac.Spawn(6,2,0,r:GetGridPosition(35),Vector(0,0),nil)
+            for i=1,490 do Isaac.Spawn(5,20,1,Vector(100,200),Vector(0,0),nil) end
+            return "ok"
+        """)
+        obs = env.step(0)[0]
+        assert len(obs["frame"]) == obs["length"] > FRAME_BYTES
+        d = decode(obs)
+        e = d["E"]
+        assert np.count_nonzero((e[:, 0] == 5) & (e[:, 1] == 20)) == 490
+        assert not d["P"][:, 176:181].any()
+        assert e[(e[:, 0] == 6) & (e[:, 1] == 2), 15].tolist() == [11]
+        y, x = divmod(82, 15)
+        assert d["canvas"][y, x, 2:].tolist() == [20, 0, 0]
+        lua("Isaac.GetPlayer(0).Position=Game():GetRoom():GetGridPosition(82);return 'ok'")
+        env.step(0)
+        plate = decode(env.step(0)[0])
+        assert plate["canvas"][y, x, 4] == 3
+        assert plate["grid_visual"][y, x, 0] != d["grid_visual"][y, x, 0]
+        env.reset(options=start)
+        lua = env.unwrapped.game.bridge.lua
+        lua("Isaac.Spawn(5,20,1,Vector(100,200),Vector(0,0),nil);return 'ok'")
+        assert decode(env.step(0)[0])["resources"].flat[84] == -1
+        lua("Game():ChangeRoom(82);return 'ok'")
+        env.step(0)
+        assert decode(env.step(0)[0])["resources"].flat[84] == ICON_BITS["coin"]
+        print("full OK | 490 coins, blood machine, pressure plate, visited-room icon")
+
+
 def batch():
     profile = NO_408 if os.getenv("ISAAC_ABP_FULL_PROFILE") else None
     starts = [{"game_seed": seed, "park": True} for seed in (57, 58)]
@@ -84,3 +124,4 @@ def batch():
 if __name__ == "__main__":
     single()
     batch()
+    full()
